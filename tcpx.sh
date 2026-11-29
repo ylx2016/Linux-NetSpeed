@@ -3523,8 +3523,8 @@ install_xanmod_generic() (
 	local cpu_level="1"
 	if wget -qO "$xanmod_work/check_x86-64_psabi.sh" https://dl.xanmod.org/check_x86-64_psabi.sh 2>/dev/null &&
 		[[ -s "$xanmod_work/check_x86-64_psabi.sh" ]]; then
-		# 输出示例 "Your CPU supports x86-64-v3"；提取最后出现的 v1-v4 数字
-		cpu_level=$(bash "$xanmod_work/check_x86-64_psabi.sh" 2>/dev/null |
+		# 官方检测脚本使用 AWK；输出示例 "CPU supports x86-64-v3"，成功时也返回非零状态。
+		cpu_level=$(awk -f "$xanmod_work/check_x86-64_psabi.sh" 2>/dev/null |
 			grep -oE '\bv[1-4]\b' | tail -n 1 | tr -d 'v')
 		[[ -z "$cpu_level" ]] && cpu_level="1"
 	else
