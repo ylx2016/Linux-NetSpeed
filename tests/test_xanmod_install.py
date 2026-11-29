@@ -80,8 +80,10 @@ wget() {
             ;;
         https://dl.xanmod.org/check_x86-64_psabi.sh)
             printf 'download:cpu\n' >> "$TEST_EVENTS"
-            payload=$(printf '#!/usr/bin/env bash\nprintf "Your CPU supports x86-64-v%s\\n"\nexit %s\n' \
-                "$TEST_CPU_LEVEL" "$TEST_CPU_LEVEL")
+            # Despite its .sh extension, the upstream helper is an AWK program.
+            # It reports its level on stdout and exits with level + 1 (v3 => 4).
+            payload=$(printf '#!/usr/bin/awk -f\nBEGIN {\n    level = %s\n    print "cpu-helper:" level >> ENVIRON["TEST_EVENTS"]\n    print "CPU supports x86-64-v" level\n    exit level + 1\n}\n' \
+                "$TEST_CPU_LEVEL")
             ;;
         *)
             printf 'unexpected-download:%s\n' "$url" >> "$TEST_EVENTS"
@@ -257,7 +259,8 @@ exit "$result"
         self.assertEqual([event for event in self.events if event in expected], expected)
         self.assertEqual(self.events.count("grub"), 1)
         self.assertIn("内核安装完毕", self.output)
-        # The upstream CPU helper exits with its level, which is nonzero for v3.
+        # The upstream AWK helper exits with level + 1, which is 4 for v3.
+        self.assertIn("cpu-helper:3", self.events)
         self.assertIn("kernel:linux-xanmod-lts-x64v3", self.events)
         self.assertEqual((self.state / "cwd-after").read_text().strip(), str(self.work))
         self.assertEqual((self.state / "trap-before").read_text(), (self.state / "trap-after").read_text())
@@ -388,10 +391,26 @@ exit "$result"
                 self.assert_new_repository()
                 self.assertFalse((self.source_parts / "xanmod-release.sources").exists())
 
-    def test_v4_cpu_uses_available_v3_package(self):
-        result = self.run_installer(cpu="4")
+    def check_awk_cpu_package(self, cpu_level, package_level):
+        result = self.run_installer(cpu=cpu_level)
         self.assertEqual(result.returncode, 0, self.output)
-        self.assertIn("kernel:linux-xanmod-lts-x64v3", self.events)
+        self.assertIn(f"cpu-helper:{cpu_level}", self.events, self.output)
+        packages = [event for event in self.events if event.startswith("kernel:")]
+        self.assertEqual(packages, [f"kernel:linux-xanmod-lts-x64v{package_level}"])
+        self.assertEqual(self.events.count("grub"), 1)
+        self.assertIn("内核安装完毕", self.output)
+
+    def test_awk_v1_cpu_with_exit_2_selects_v1_package(self):
+        self.check_awk_cpu_package("1", "1")
+
+    def test_awk_v2_cpu_with_exit_3_selects_v2_package(self):
+        self.check_awk_cpu_package("2", "2")
+
+    def test_awk_v3_cpu_with_exit_4_selects_v3_package(self):
+        self.check_awk_cpu_package("3", "3")
+
+    def test_awk_v4_cpu_with_exit_5_selects_available_v3_package(self):
+        self.check_awk_cpu_package("4", "3")
         self.assertFalse(any("x64v4" in event for event in self.events))
 
 
