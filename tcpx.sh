@@ -3363,7 +3363,7 @@ check_sys_official_bbr() {
 }
 
 # 统一 Xanmod 安装引擎
-install_xanmod_generic() {
+install_xanmod_generic() (
 	local edition="$1" # main, lts, edge, rt
 	pre_install_check || return 1
 	[[ "${OS_ARCH}" != "x86_64" ]] && {
@@ -3375,37 +3375,156 @@ install_xanmod_generic() {
 		return 1
 	}
 
-	apt update
-	apt-get install gnupg gnupg2 gnupg1 wget -y
+	# XanMod 已改用发行版代号；优先使用官方支持的原生代号，再尝试 Ubuntu 基础代号。
+	# 支持列表见 https://xanmod.org/；不要猜测未知衍生版的基础系统。
+	local suite="" candidate
+	for candidate in "${VERSION_CODENAME:-}" "${UBUNTU_CODENAME:-}"; do
+		case "$candidate" in
+		bookworm | trixie | forky | sid | noble | plucky | questing | resolute | stonking | faye | gigi | wilma | xia | zara | zena)
+			suite="$candidate"
+			break
+			;;
+		esac
+	done
+	if [[ -z "$suite" ]]; then
+		echo -e "${ERROR} XanMod 不支持或无法识别当前发行版代号 (${VERSION_CODENAME:-unknown})，请核对官网支持列表。"
+		return 1
+	fi
+	if [[ "$suite" =~ ^(bookworm|faye)$ && "$edition" != "lts" ]]; then
+		echo -e "${ERROR} XanMod 的 ${suite} 仓库仅提供 LTS，请选择菜单 [10]。"
+		return 1
+	fi
 
-	# 清除可能存在的旧版或重复源 (兼容 PR 提到的 .sources 与冲突问题)
-	rm -f /etc/apt/sources.list.d/xanmod-kernel.list
-	rm -f /etc/apt/sources.list.d/xanmod-release.list
-	rm -f /etc/apt/sources.list.d/xanmod-kernel.sources
-	sed -i '/deb.xanmod.org/d' /etc/apt/sources.list 2>/dev/null
+	local source_file="/etc/apt/sources.list.d/xanmod-kernel.list"
+	local keyring="/usr/share/keyrings/xanmod-archive-keyring.gpg"
+	local xanmod_list_pattern='^[[:space:]]*deb(-src)?[[:space:]]+([[][^]]*[]][[:space:]]+)?https?://deb[.]xanmod[.]org/?[[:space:]]'
+	local source_files=(
+		"$source_file"
+		/etc/apt/sources.list.d/xanmod-release.list
+		/etc/apt/sources.list.d/xanmod-kernel.sources
+		/etc/apt/sources.list.d/xanmod-release.sources
+	)
+	local file
+	# 只替换专用 XanMod 文件；混合了其他仓库的文件交由用户整理，避免误删。
+	for file in "${source_files[@]}"; do
+		[[ -f "$file" ]] || continue
+		if [[ "$file" == *.sources ]]; then
+			if ! awk '
+				/^[[:space:]]*#/ { next }
+				/^[[:space:]]*$/ {
+					if (entry && !entry_uri) exit 1
+					entry = entry_uri = uris = 0
+					next
+				}
+				/^[^[:space:]]/ {
+					colon = index($0, ":")
+					if (!colon) exit 1
+					entry = 1
+					uris = (tolower(substr($0, 1, colon - 1)) == "uris")
+					value = substr($0, colon + 1)
+				}
+				/^[[:space:]]/ {
+					if (!entry) exit 1
+					value = $0
+				}
+				uris {
+					n = split(value, values, /[[:space:]]+/)
+					for (i = 1; i <= n; i++) {
+						if (values[i] == "") continue
+						if (values[i] !~ /^https?:\/\/deb[.]xanmod[.]org\/?$/) exit 1
+						found = entry_uri = 1
+					}
+				}
+				END { if (!found || (entry && !entry_uri)) exit 1 }
+			' "$file"; then
+				echo -e "${ERROR} ${file} 不是独立的 XanMod 源配置，请先手动整理；本次未修改配置。"
+				return 1
+			fi
+		elif ! awk -v pattern="$xanmod_list_pattern" '
+			/^[[:space:]]*($|#)/ { next }
+			$0 !~ pattern { exit 1 }
+		' "$file"; then
+			echo -e "${ERROR} ${file} 含有其他源或无法识别的配置，请先手动整理；本次未修改配置。"
+			return 1
+		fi
+	done
 
-	# 使用现代化的 signed-by 格式写入 GPG 密钥与源，彻底消除 apt 警告
-	wget -qO - https://dl.xanmod.org/gpg.key | gpg --dearmor --yes -o /usr/share/keyrings/xanmod-archive-keyring.gpg
-	echo 'deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org releases main' | tee /etc/apt/sources.list.d/xanmod-kernel.list
-
-	# 在临时目录下载并运行 CPU 支持等级检测脚本，避免污染调用方 CWD
+	# 子 shell 隔离临时函数和 EXIT trap，不改变菜单调用方的工作目录或 RETURN trap。
 	local xanmod_work
 	xanmod_work=$(mktemp -d /tmp/xanmod_install.XXXXXX) || {
 		echo -e "${ERROR} 无法创建临时目录！"
 		return 1
 	}
-	trap 'cd /tmp; rm -rf "$xanmod_work"; trap - RETURN' RETURN
-	cd "$xanmod_work" || {
-		echo -e "${ERROR} 无法进入临时目录！"
-		return 1
+	trap 'rm -rf "$xanmod_work"' EXIT
+	local config_files=("${source_files[@]}" /etc/apt/sources.list "$keyring")
+	mkdir -p "$xanmod_work/backup" || return 1
+	for file in "${config_files[@]}"; do
+		if [[ -e "$file" || -L "$file" ]]; then
+			if ! cp -a --parents -- "$file" "$xanmod_work/backup/"; then
+				echo -e "${ERROR} 备份 ${file} 失败，已中止。"
+				return 1
+			fi
+		fi
+	done
+
+	local restore_config=1
+	cleanup_xanmod_install() {
+		local status=$? restore_failed=0 path
+		if [[ "$restore_config" -eq 1 ]]; then
+			for path in "${config_files[@]}"; do
+				if [[ -e "$xanmod_work/backup$path" || -L "$xanmod_work/backup$path" ]]; then
+					cp -a --remove-destination -- "$xanmod_work/backup$path" "$path" || restore_failed=1
+				else
+					rm -f -- "$path" || restore_failed=1
+				fi
+			done
+			if [[ "$restore_failed" -eq 1 ]]; then
+				echo -e "${ERROR} 配置恢复不完整，备份保留在 ${xanmod_work}/backup，请手动恢复。"
+				exit 1
+			fi
+			echo -e "${TIP} 已恢复安装前的软件源和密钥配置；此操作不回滚已经执行的 APT/dpkg 安装。"
+		fi
+		rm -rf "$xanmod_work"
+		exit "$status"
 	}
+	trap cleanup_xanmod_install EXIT
+
+	# 先停用旧 releases 源，再更新 APT，否则已有坏源会阻止依赖准备和修复。
+	if ! rm -f -- "${source_files[@]}"; then
+		echo -e "${ERROR} 停用旧 XanMod 源失败。"
+		return 1
+	fi
+	if [[ -f /etc/apt/sources.list ]] && grep -Eq "$xanmod_list_pattern" /etc/apt/sources.list; then
+		if ! sed -i -E "\\|${xanmod_list_pattern}|d" /etc/apt/sources.list; then
+			echo -e "${ERROR} 清理 sources.list 中的旧 XanMod 源失败。"
+			return 1
+		fi
+	fi
+	if ! apt-get --error-on=any update || ! apt-get install -y gnupg wget ca-certificates; then
+		echo -e "${ERROR} XanMod 安装依赖准备失败，请检查上方 APT 输出。"
+		return 1
+	fi
+
+	# 下载和解码分别检查，成功后才替换实际 keyring，避免管道掩盖下载失败。
+	if ! wget -qO "$xanmod_work/archive.key" https://dl.xanmod.org/archive.key ||
+		! gpg --batch --yes --dearmor -o "$xanmod_work/archive.gpg" "$xanmod_work/archive.key" ||
+		[[ ! -s "$xanmod_work/archive.gpg" ]]; then
+		echo -e "${ERROR} XanMod 官方签名密钥下载或导入失败。"
+		return 1
+	fi
+	if ! install -d -m 0755 /usr/share/keyrings /etc/apt/sources.list.d ||
+		! install -m 0644 "$xanmod_work/archive.gpg" "$keyring" ||
+		! printf 'deb [signed-by=%s] http://deb.xanmod.org %s main\n' "$keyring" "$suite" >"$source_file" ||
+		! chmod 0644 "$source_file"; then
+		echo -e "${ERROR} 写入 XanMod 软件源或密钥失败。"
+		return 1
+	fi
 
 	local cpu_level="1"
-	if wget -qO check_x86-64_psabi.sh https://dl.xanmod.org/check_x86-64_psabi.sh 2>/dev/null &&
-		[[ -s check_x86-64_psabi.sh ]]; then
-		chmod +x check_x86-64_psabi.sh
-		# 输出示例 "Your CPU supports x86-64-v3"；提取最后出现的 v1-v4 数字
-		cpu_level=$(./check_x86-64_psabi.sh 2>/dev/null |
+	if wget -qO "$xanmod_work/check_x86-64_psabi.sh" https://dl.xanmod.org/check_x86-64_psabi.sh 2>/dev/null &&
+		[[ -s "$xanmod_work/check_x86-64_psabi.sh" ]]; then
+		# 官方检测脚本使用 AWK；输出示例 "CPU supports x86-64-v3"，成功时也返回非零状态。
+		cpu_level=$(awk -f "$xanmod_work/check_x86-64_psabi.sh" 2>/dev/null |
 			grep -oE '\bv[1-4]\b' | tail -n 1 | tr -d 'v')
 		[[ -z "$cpu_level" ]] && cpu_level="1"
 	else
@@ -3413,21 +3532,33 @@ install_xanmod_generic() {
 	fi
 	echo -e "${INFO} CPU 支持等级: \033[32mv${cpu_level}\033[0m"
 
-	apt update
+	if ! apt-get --error-on=any update; then
+		echo -e "${ERROR} XanMod 软件源更新失败，请检查上方 APT 输出。"
+		return 1
+	fi
 	local pkg_name="linux-xanmod"
 	[[ "$edition" != "main" ]] && pkg_name="linux-xanmod-${edition}"
 
 	if [[ "$cpu_level" -ge 3 ]]; then
-		apt install "${pkg_name}-x64v3" -y
+		pkg_name+="-x64v3"
 	elif [[ "$cpu_level" -ge 2 ]]; then
-		apt install "${pkg_name}-x64v2" -y
+		pkg_name+="-x64v2"
 	else
-		apt install "${pkg_name}-x64v1" -y
+		pkg_name+="-x64v1"
 	fi
 
-	BBR_grub
+	if ! apt-get install -y "$pkg_name"; then
+		echo -e "${ERROR} ${pkg_name} 安装失败，请检查上方 APT/dpkg 输出。"
+		return 1
+	fi
+	# 包已安装成功，保留有效新源以便后续更新；引导失败需要单独处理。
+	restore_config=0
+	if ! BBR_grub; then
+		echo -e "${ERROR} XanMod 内核包已安装，但系统引导更新失败；请修复引导后再重启。"
+		return 1
+	fi
 	echo -e "${TIP} 内核安装完毕。"
-}
+)
 
 check_sys_official_xanmod_main() { install_xanmod_generic "main"; }
 check_sys_official_xanmod_lts() { install_xanmod_generic "lts"; }
